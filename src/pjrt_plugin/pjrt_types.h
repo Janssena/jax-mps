@@ -45,11 +45,19 @@ struct PJRT_DeviceDescription {
     PJRT_Device* device;  // Back-pointer to the device
 };
 
-struct PJRT_Memory {
+// PJRT_Memory and PJRT_Error became concrete structs in the XLA header with
+// PJRT C API 0.114 (each is a vtable pointer the plugin fills in), so our
+// per-instance data lives in these wrappers with the API struct first.
+struct MpsMemory {
+    PJRT_Memory base;
     PJRT_Device* device;
     PJRT_Client* client;
     int id;
 };
+
+inline MpsMemory* ToMps(PJRT_Memory* memory) {
+    return reinterpret_cast<MpsMemory*>(memory);
+}
 
 struct PJRT_TopologyDescription {
     PJRT_Client* client;
@@ -84,6 +92,24 @@ struct PJRT_Executable {
             output_types.resize(num_outputs, PJRT_Buffer_Type_F32);
             output_dims.resize(num_outputs * 8, 0);  // up to 8 dims per output
             output_dim_sizes.resize(num_outputs, 0);
+        });
+    }
+
+    // MLIR assembly returned by PJRT_Executable_OptimizedProgram (consumed e.g.
+    // by Reactant.jl during compilation). jax-mps runs StableHLO simplification
+    // + MpsFusionPass before execution (stablehlo_parser.cc), so this is printed
+    // from the post-pass module MlxExecutable actually walks, not the program
+    // the executable was compiled from. Printed once and cached: PJRT's protocol
+    // is a size query followed by a fill, and the two must agree on the size or
+    // the caller's buffer overflows. Empty if there is no module to print.
+    mutable std::string optimized_program;
+    mutable std::once_flag optimized_program_flag;
+
+    void initOptimizedProgram() const {
+        std::call_once(optimized_program_flag, [this] {
+            if (executable) {
+                optimized_program = executable->OptimizedModuleText();
+            }
         });
     }
 };
@@ -134,10 +160,22 @@ struct PJRT_Event {
 // Error type
 // ============================================================================
 
-struct PJRT_Error {
+struct MpsError {
+    PJRT_Error base;
     std::string message;
     PJRT_Error_Code code;
 };
+
+inline MpsError* ToMps(PJRT_Error* error) {
+    return reinterpret_cast<MpsError*>(error);
+}
+
+inline const MpsError* ToMps(const PJRT_Error* error) {
+    return reinterpret_cast<const MpsError*>(error);
+}
+
+// Defined in pjrt_client.cc alongside the error accessors.
+extern const PJRT_Error_FunctionTable kMpsErrorVtable;
 
 // ============================================================================
 // Helper functions

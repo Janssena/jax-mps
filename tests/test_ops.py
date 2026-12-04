@@ -13,10 +13,12 @@ from .configs import (
     make_control_flow_op_configs,
     make_conv_op_configs,
     make_conversion_op_configs,
+    make_donation_op_configs,
     make_flax_op_configs,
     make_fused_op_configs,
     make_linalg_op_configs,
     make_matmul_op_configs,
+    make_metal_kernel_op_configs,
     make_misc_op_configs,
     make_numpyro_op_configs,
     make_quantized_op_configs,
@@ -53,9 +55,11 @@ OPERATION_TEST_CONFIGS = [
     *make_control_flow_op_configs(),
     *make_conv_op_configs(),
     *make_conversion_op_configs(),
+    *make_donation_op_configs(),
     *make_flax_op_configs(),
     *make_linalg_op_configs(),
     *make_matmul_op_configs(),
+    *make_metal_kernel_op_configs(),
     *make_misc_op_configs(),
     *make_numpyro_op_configs(),
     *make_quantized_op_configs(),
@@ -278,6 +282,95 @@ module @test {{
     buf = jax.device_put(x, devices[0])
     result = numpy.asarray(exe.execute([buf])[0])
     expected = expected_fn(x)
+    numpy.testing.assert_allclose(result, expected, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "in_shape,out_shape,broadcast_dims",
+    [
+        # Ascending dims: the common, unaffected path (broadcastDims already
+        # sorted, so the handler's isAscending fast path skips the transpose).
+        pytest.param((4, 5), (4, 5, 3), [0, 1], id="ascending"),
+        # Minimal non-ascending case: a pairwise swap. A trailing size-1 axis
+        # is appended so this stays a rank-increasing broadcast_in_dim -- a
+        # pure rank-preserving permutation gets canonicalized to
+        # stablehlo.transpose by the plugin's own simplification pass before
+        # HandleBroadcastInDim ever sees it (verified via
+        # JAX_MPS_DUMP_OPTIMIZED_IR), so it wouldn't touch this handler at all.
+        pytest.param((2, 3), (3, 2, 1), [1, 0], id="swap"),
+        # A reordering touching every axis, not just two -- checks that the
+        # sort-based axis reordering generalizes beyond a single transposition
+        # (e.g. a cyclic or fully-reversed permutation), not just adjacent
+        # swaps. Trailing size-1 axis for the same reason as `swap` above.
+        pytest.param((2, 3, 4), (4, 3, 2, 1), [2, 1, 0], id="full_reverse"),
+        # Size-1 axis STRETCHED under a permutation: spec C5 lets an operand dim
+        # of 1 broadcast to a larger result dim, and here that coincides with a
+        # non-ascending mapping. Input axis 0 (size 1) -> output axis 2 (size 6,
+        # stretched); axis 1 (size 4) -> output axis 1; axis 2 (size 5) -> output
+        # axis 0. The transpose and the stretch have to compose in the right
+        # order, which neither a pure-permutation nor a pure-stretch case checks.
+        pytest.param((1, 4, 5), (5, 4, 6), [2, 1, 0], id="permuted_stretch"),
+        # A synthetic, non-adjacent permutation at rank 4 (arbitrary shapes, no
+        # particular model's IR), confirms the sort-based reordering scales
+        # past the small ranks exercised above rather than being coincidentally
+        # correct only for rank <= 3. Trailing size-1 axis, same reason as `swap`.
+        pytest.param(
+            (2, 3, 4, 5), (3, 4, 5, 2, 1), [3, 0, 1, 2], id="higher_rank_permutation"
+        ),
+    ],
+)
+def test_broadcast_in_dim_permuted(in_shape, out_shape, broadcast_dims) -> None:
+    """stablehlo.broadcast_in_dim with non-ascending broadcast_dimensions.
+
+    StableHLO allows broadcast_dimensions to be unsorted, which encodes an axis
+    permutation (a transpose), not just size-1-dim insertion. Reshaping alone
+    (the old handler) preserves row-major order and silently returns transposed
+    data.
+
+    Raw StableHLO is used here to pin exact broadcast_dimensions lists
+    independently of JAX tracing. jax.lax.broadcast_in_dim accepts unsorted
+    broadcast_dimensions and lowers them verbatim (jax.jit of
+    broadcast_dimensions=(1, 0) emits `dims = [1,0]`); the
+    broadcast_in_dim-nonascending-dims config in tests/configs/shape.py covers
+    that path. It went untested simply because no existing test happened to use
+    an unsorted list.
+    """
+    OperationTestConfig.EXERCISED_STABLEHLO_OPS.add("stablehlo.broadcast_in_dim")
+    if TEST_MODE == "cpu":
+        pytest.skip("MPS-specific test skipped in CPU-only mode")
+
+    from jax._src import xla_bridge
+    from jaxlib import xla_client
+
+    in_ty = "x".join(str(d) for d in in_shape)
+    out_ty = "x".join(str(d) for d in out_shape)
+    dims_txt = ", ".join(str(d) for d in broadcast_dims)
+    stablehlo_text = f"""
+module @test {{
+  func.func @main(%arg0: tensor<{in_ty}xf32>) -> tensor<{out_ty}xf32> {{
+    %0 = stablehlo.broadcast_in_dim %arg0, dims = [{dims_txt}] : (tensor<{in_ty}xf32>) -> tensor<{out_ty}xf32>
+    return %0 : tensor<{out_ty}xf32>
+  }}
+}}
+"""
+
+    client = xla_bridge.get_backend("mps")
+    devices = client.local_devices()
+    device_list = xla_client.DeviceList(tuple(devices[:1]))
+    exe = client.compile_and_load(stablehlo_text.encode(), device_list)
+
+    x = numpy.arange(numpy.prod(in_shape), dtype=numpy.float32).reshape(in_shape)
+    buf = jax.device_put(x, devices[0])
+    result = numpy.asarray(exe.execute([buf])[0])
+
+    # Reference: place each input axis at its target output dim, size-1 elsewhere,
+    # then broadcast -- using numpy.transpose (a trusted primitive) for the
+    # permutation the old handler omitted.
+    order = sorted(range(x.ndim), key=lambda i: broadcast_dims[i])
+    inter = [1] * len(out_shape)
+    for i in order:
+        inter[broadcast_dims[i]] = x.shape[i]
+    expected = numpy.broadcast_to(numpy.transpose(x, order).reshape(inter), out_shape)
     numpy.testing.assert_allclose(result, expected, atol=1e-5, rtol=1e-5)
 
 

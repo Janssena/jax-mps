@@ -19,17 +19,22 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_set>
 
 #include "llvm/Support/JSON.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Matchers.h"
 #include "pjrt_plugin/ops/handler_utils.h"
+#include "pjrt_plugin/ops/metal_kernel_lib.h"
 #include "stablehlo/dialect/StablehloOps.h"
 
 namespace jax_mps {
 
 namespace {
+
+// Metal exposes buffer slots [[buffer(0)]]..[[buffer(30)]].
+constexpr unsigned kMaxMetalBuffers = 31;
 
 // Complete all in-flight GPU work before a control-flow primitive touches
 // its inputs (jax-mps#195). WhileLoopPrimitive / CasePrimitive run on the
@@ -108,6 +113,47 @@ mlx::core::array MaskToAdditive(const mlx::core::array& mask, mlx::core::Dtype d
 bool IsValidSdpaMaskDtype(const mlx::core::array& mask) {
     return mask.dtype() == mlx::core::bool_ ||
            mlx::core::issubdtype(mask.dtype(), mlx::core::floating);
+}
+
+// MLX's fused SDPA kernels cover only a fixed set of head dimensions — 64/80/128 for the full
+// path, 64/96/128/256 for the vector path (see ScaledDotProductAttention::use_fallback). Anything
+// else silently takes an unfused fallback that materialises the entire score matrix. For the
+// attention shapes protein structure models use (AlphaFold2 8 and 32, Boltz-2 triangle attention
+// 32, token attention 24) that fallback is catastrophic: with the third index folded into the
+// batch it is hundreds of GiB. See jax-mps#203.
+//
+// Zero-padding the head axis is exact, not an approximation: the padded lanes contribute 0 to
+// q·k, and the padded value lanes produce output lanes that are sliced off again. Only 64 and 128
+// are padded to, because those are the two dims supported by BOTH the full and the vector path,
+// so the choice cannot depend on the sequence length.
+int SdpaPaddedHeadDim(int head_dim) {
+    if (head_dim == 64 || head_dim == 80 || head_dim == 128)
+        return head_dim;   // already fused
+    if (head_dim < 64)
+        return 64;
+    if (head_dim < 128)
+        return 128;
+    return head_dim;       // > 128: no kernel exists, leave it to the fallback
+}
+
+// Zero-pad the trailing (head) axis up to `padded`.
+mlx::core::array PadHeadDim(const mlx::core::array& x, int padded) {
+    int head_dim = x.shape().back();
+    if (head_dim >= padded)
+        return x;
+    std::vector<std::pair<int, int>> width(x.ndim(), {0, 0});
+    width.back() = {0, padded - head_dim};
+    return mlx::core::pad(x, width, mlx::core::zeros(mlx::core::Shape{}, x.dtype()));
+}
+
+// Drop padded lanes from the trailing (head) axis.
+mlx::core::array UnpadHeadDim(const mlx::core::array& x, int head_dim) {
+    if (x.shape().back() == head_dim)
+        return x;
+    mlx::core::Shape start(x.ndim(), 0);
+    mlx::core::Shape stop = x.shape();
+    stop.back() = head_dim;
+    return mlx::core::slice(x, std::move(start), std::move(stop));
 }
 
 // Common helper for return-like operations (func.return, stablehlo.return)
@@ -1413,7 +1459,39 @@ inline uint32_t tfry_rotl(uint32_t x, uint32_t n) {
     return outs;
 }
 
+// LAPACK reports failure (info != 0) on non-finite input, and MLX's CPU
+// eigh/svd turn that into an exception. XLA instead returns NaN for the affected
+// batch elements (#244), which optimizers rely on to reject trial steps. Returns
+// a per-matrix "all finite" mask of shape a.shape[:-2] and a copy of `a` whose
+// non-finite matrices are zeroed so LAPACK runs safely; pass the decomposition
+// outputs through MaskNonFiniteOutput afterwards. `read_mask` restricts the
+// check to the entries LAPACK reads (e.g. one triangle for eigh).
+std::pair<mlx::core::array, mlx::core::array> GuardNonFiniteMatrices(
+    const mlx::core::array& a, const std::optional<mlx::core::array>& read_mask = std::nullopt) {
+    auto finite = mlx::core::isfinite(a);
+    if (read_mask)
+        finite = mlx::core::logical_or(finite, mlx::core::logical_not(*read_mask));
+    int ndim = static_cast<int>(a.ndim());
+    auto ok = mlx::core::all(finite, {ndim - 2, ndim - 1});
+    auto ok_mat = mlx::core::expand_dims(ok, {-2, -1});
+    auto safe = mlx::core::where(ok_mat, a, mlx::core::zeros_like(a));
+    return {ok, safe};
+}
+
+// Replace the outputs of non-finite batch elements (per `ok` from
+// GuardNonFiniteMatrices) with NaN.
+mlx::core::array MaskNonFiniteOutput(const mlx::core::array& out, const mlx::core::array& ok) {
+    int extra = static_cast<int>(out.ndim()) - static_cast<int>(ok.ndim());
+    std::vector<int> axes(extra);
+    for (int i = 0; i < extra; ++i)
+        axes[i] = -1 - i;
+    auto nan =
+        mlx::core::astype(mlx::core::array(std::numeric_limits<float>::quiet_NaN()), out.dtype());
+    return mlx::core::where(mlx::core::expand_dims(ok, axes), out, nan);
+}
+
 // Handler for stablehlo.custom_call
+// NOLINTNEXTLINE(readability-function-size)
 bool HandleCustomCall(mlir::Operation* op, ValueMap& values, std::vector<mlx::core::array>& outputs,
                       ExecContext& ctx) {
     auto customCallOp = CastOp<mlir::stablehlo::CustomCallOp>(op, "stablehlo.custom_call");
@@ -1421,6 +1499,15 @@ bool HandleCustomCall(mlir::Operation* op, ValueMap& values, std::vector<mlx::co
         return false;
 
     auto callTargetName = customCallOp.getCallTargetName().str();
+
+    // The parser renames `mhlo.*` targets to `mps.mhlo.*` so the reported
+    // optimized program exports to HLO (see finalizeModule in
+    // stablehlo_parser.cc). Strip the prefix so both spellings dispatch below,
+    // which also lets that program be compiled again by this plugin.
+    static constexpr std::string_view kMpsMhloPrefix = "mps.mhlo.";
+    if (std::string_view{callTargetName}.substr(0, kMpsMhloPrefix.size()) == kMpsMhloPrefix) {
+        callTargetName.erase(0, std::string_view{"mps."}.size());
+    }
 
     // Handle Sharding annotation and SPMD shape ops - just pass input through
     if (callTargetName == "Sharding" || callTargetName == "SPMDFullToShardShape" ||
@@ -1503,9 +1590,15 @@ bool HandleCustomCall(mlir::Operation* op, ValueMap& values, std::vector<mlx::co
             scale = static_cast<float>(*v);
 
         auto additive_mask = MaskToAdditive(*mask, queries->dtype());
-        auto result = mlx::core::fast::scaled_dot_product_attention(*queries, *keys, *vals, scale,
-                                                                    "", additive_mask);
-        values.emplace(ToKey(op->getResult(0)), std::move(result));
+        // Output head dim follows the VALUES; MLX's fused path additionally requires query and
+        // value head dims to match, so both are padded to the same target.
+        int q_head_dim = queries->shape().back();
+        int v_head_dim = vals->shape().back();
+        int padded = SdpaPaddedHeadDim(std::max(q_head_dim, v_head_dim));
+        auto result = mlx::core::fast::scaled_dot_product_attention(
+            PadHeadDim(*queries, padded), PadHeadDim(*keys, padded), PadHeadDim(*vals, padded),
+            scale, "", additive_mask);
+        values.emplace(ToKey(op->getResult(0)), UnpadHeadDim(result, v_head_dim));
         return true;
     }
 
@@ -1526,8 +1619,13 @@ bool HandleCustomCall(mlir::Operation* op, ValueMap& values, std::vector<mlx::co
         if (auto v = bc.getNumber("scale"))
             scale = static_cast<float>(*v);
 
-        auto result =
-            mlx::core::fast::scaled_dot_product_attention(*queries, *keys, *vals, scale, "causal");
+        int q_head_dim = queries->shape().back();
+        int v_head_dim = vals->shape().back();
+        int padded = SdpaPaddedHeadDim(std::max(q_head_dim, v_head_dim));
+        auto result = mlx::core::fast::scaled_dot_product_attention(
+            PadHeadDim(*queries, padded), PadHeadDim(*keys, padded), PadHeadDim(*vals, padded),
+            scale, "causal");
+        result = UnpadHeadDim(result, v_head_dim);
         values.emplace(ToKey(op->getResult(0)), std::move(result));
         return true;
     }
@@ -1609,6 +1707,426 @@ bool HandleCustomCall(mlir::Operation* op, ValueMap& values, std::vector<mlx::co
         auto out = mlx::core::quantized_matmul(*x, *packed, *scales, *biases, transpose, group_size,
                                                bits, "affine");
         values.emplace(ToKey(op->getResult(0)), std::move(out));
+        return true;
+    }
+
+    // Handle mps.metal_kernel_jit, run user-supplied MSL source via
+    // mlx::core::fast::metal_kernel with JIT runtime compilation.
+    // backend_config:
+    //   {"name": str, "source": str, "header": str,
+    //    "input_names": [str, ...], "output_names": [str, ...],
+    //    "grid": [x, y, z], "threadgroup": [x, y, z]}
+    // Operands map positionally to input_names; result types (shape + dtype) to
+    // output_names. `grid` is the total thread count per dim (MLX
+    // dispatchThreads); `threadgroup` is threads per group. Inputs are made
+    // row-contiguous so the source can index with baked strides.
+    if (callTargetName == "mps.metal_kernel_jit") {
+        auto bc = ParseBackendConfig(customCallOp);
+        auto nameOpt = bc.getString("name");
+        auto sourceOpt = bc.getString("source");
+        if (!nameOpt || !sourceOpt) {
+            MPS_LOG_ERROR("mps.metal_kernel_jit: backend_config missing name/source\n");
+            return false;
+        }
+        std::string header;
+        if (auto h = bc.getString("header"))
+            header = h->str();
+
+        auto readNames = [&](const char* key, std::vector<std::string>& out) -> bool {
+            auto* arr = bc.getArray(key);
+            if (!arr)
+                return false;
+            for (auto& v : *arr) {
+                auto s = v.getAsString();
+                if (!s)
+                    return false;
+                out.emplace_back(s->str());
+            }
+            return true;
+        };
+        std::vector<std::string> input_names;
+        std::vector<std::string> output_names;
+        if (!readNames("input_names", input_names) || !readNames("output_names", output_names)) {
+            MPS_LOG_ERROR("mps.metal_kernel_jit: input_names/output_names missing or malformed\n");
+            return false;
+        }
+
+        auto readTriple = [&](const char* key, std::tuple<int, int, int>& out, int minv) -> bool {
+            auto* arr = bc.getArray(key);
+            if (!arr || arr->size() != 3)
+                return false;
+            int vals[3];
+            for (int i = 0; i < 3; ++i) {
+                auto n = (*arr)[i].getAsInteger();
+                if (!n || *n < minv || *n > std::numeric_limits<int>::max())
+                    return false;
+                vals[i] = static_cast<int>(*n);
+            }
+            out = std::make_tuple(vals[0], vals[1], vals[2]);
+            return true;
+        };
+        std::tuple<int, int, int> grid;
+        std::tuple<int, int, int> threadgroup;
+        if (!readTriple("grid", grid, 1) || !readTriple("threadgroup", threadgroup, 1)) {
+            MPS_LOG_ERROR("mps.metal_kernel_jit: grid/threadgroup missing or out of range\n");
+            return false;
+        }
+
+        if (op->getNumOperands() != input_names.size()) {
+            MPS_LOG_ERROR("mps.metal_kernel_jit: %u operands but %zu input_names\n",
+                          op->getNumOperands(), input_names.size());
+            return false;
+        }
+        if (op->getNumResults() != output_names.size()) {
+            MPS_LOG_ERROR("mps.metal_kernel_jit: %u results but %zu output_names\n",
+                          op->getNumResults(), output_names.size());
+            return false;
+        }
+        // MLX also binds one buffer per <input>_shape / _strides / _ndim the
+        // source references (see mlx::core::fast::metal_kernel).
+        unsigned metadataBuffers = 0;
+        for (const auto& n : input_names) {
+            for (const char* suffix : {"_shape", "_strides", "_ndim"}) {
+                if (sourceOpt->contains(n + suffix))
+                    ++metadataBuffers;
+            }
+        }
+        if (op->getNumOperands() + op->getNumResults() + metadataBuffers > kMaxMetalBuffers) {
+            MPS_LOG_ERROR(
+                "mps.metal_kernel_jit: %u inputs + %u outputs + %u shape/stride/ndim "
+                "buffers needs more than the %u buffer slots Metal provides\n",
+                op->getNumOperands(), op->getNumResults(), metadataBuffers, kMaxMetalBuffers);
+            return false;
+        }
+
+        std::vector<mlx::core::array> inputs;
+        inputs.reserve(op->getNumOperands());
+        for (unsigned i = 0; i < op->getNumOperands(); ++i) {
+            auto* v = RequireValue(values, op->getOperand(i), "mps.metal_kernel_jit");
+            if (!v)
+                return false;
+            inputs.push_back(*v);
+        }
+
+        std::vector<mlx::core::Shape> out_shapes;
+        std::vector<mlx::core::Dtype> out_dtypes;
+        out_shapes.reserve(op->getNumResults());
+        out_dtypes.reserve(op->getNumResults());
+        for (unsigned i = 0; i < op->getNumResults(); ++i) {
+            auto rt = mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(i).getType());
+            if (!rt) {
+                MPS_LOG_ERROR("mps.metal_kernel_jit: result %u is not RankedTensorType\n", i);
+                return false;
+            }
+            out_shapes.push_back(GetShape(rt));
+            out_dtypes.push_back(MlirTypeToMlxDtype(rt.getElementType()));
+        }
+
+        // Hack: prevent MLX caching different kernels with same name by hashing
+        // see: https://github.com/ml-explore/mlx/issues/3832
+        std::string name = nameOpt->str();
+        uint64_t h = 0xcbf29ce484222325ULL;  // FNV-1a 64-bit offset basis
+        auto foldBytes = [&h](const void* data, size_t size) {
+            const auto* bytes = static_cast<const unsigned char*>(data);
+            for (size_t i = 0; i < size; ++i)
+                h = (h ^ bytes[i]) * 0x100000001b3ULL;  // FNV-1a 64-bit prime
+        };
+        // Length-prefix every field so different splits of the same bytes
+        // (e.g. source="a", header="bc" vs source="ab", header="c") differ.
+        auto fold = [&foldBytes](const std::string& s) {
+            uint64_t size = s.size();
+            foldBytes(&size, sizeof(size));
+            foldBytes(s.data(), s.size());
+        };
+        fold(name);
+        fold(sourceOpt->str());
+        fold(header);
+        for (const auto* names : {&input_names, &output_names}) {
+            uint64_t count = names->size();
+            foldBytes(&count, sizeof(count));
+            for (const auto& n : *names)
+                fold(n);
+        }
+        std::string uniqueName = name + "_" + std::to_string(h);
+        auto kernel = mlx::core::fast::metal_kernel(uniqueName, input_names, output_names,
+                                                    sourceOpt->str(), header,
+                                                    /*ensure_row_contiguous=*/true,
+                                                    /*atomic_outputs=*/false);
+        auto results = kernel(inputs, out_shapes, out_dtypes, grid, threadgroup,
+                              /*template_args=*/{}, /*init_value=*/std::nullopt,
+                              /*verbose=*/false, {});
+        if (results.size() != op->getNumResults()) {
+            MPS_LOG_ERROR("mps.metal_kernel_jit: kernel produced %zu outputs, expected %u\n",
+                          results.size(), op->getNumResults());
+            return false;
+        }
+        for (unsigned i = 0; i < op->getNumResults(); ++i)
+            values.emplace(ToKey(op->getResult(i)), std::move(results[i]));
+        return true;
+    }
+
+    // Handle mps.metal_kernel_lib, dispatch a named kernel from a precompiled .metallib.
+    // backend_config:
+    //   {"name": str, "metallib_path": str, "hash_name": str?,
+    //    "grid": [x,y,z], "threadgroup": [x,y,z],
+    //    "buffers": [{"slot": int, "kind": "input"|"output"|"bytes",
+    //                 "arg": int?, "bytes": [uint8...]?,
+    //                 "bytes_to_zero": int? (output only: zero that many leading
+    //                                  bytes before dispatch, as triton_kernel_call)}, ...]?,
+    //    "function_constants": [{"index": int,
+    //                            "type": "bool"|"int"|"uint"|"float",
+    //                            "value": number}, ...]?}
+    // Without "buffers", operands bind to buffers 0..N-1 and results to
+    // N..N+M-1 (all made row-contiguous). Result types give output shapes/dtypes.
+    if (callTargetName == "mps.metal_kernel_lib") {
+        auto bc = ParseBackendConfig(customCallOp);
+        auto nameOpt = bc.getString("name");
+        auto pathOpt = bc.getString("metallib_path");
+        if (!nameOpt || !pathOpt) {
+            MPS_LOG_ERROR("mps.metal_kernel_lib: backend_config missing name/metallib_path\n");
+            return false;
+        }
+        std::string hash_name;
+        if (auto h = bc.getString("hash_name"))
+            hash_name = h->str();
+
+        auto readTriple = [&](const char* key, std::array<int, 3>& out, int minv) -> bool {
+            auto* arr = bc.getArray(key);
+            if (!arr || arr->size() != 3)
+                return false;
+            for (int i = 0; i < 3; ++i) {
+                auto n = (*arr)[i].getAsInteger();
+                if (!n || *n < minv || *n > std::numeric_limits<int>::max())
+                    return false;
+                out[i] = static_cast<int>(*n);
+            }
+            return true;
+        };
+        std::array<int, 3> grid{};
+        std::array<int, 3> threadgroup{};
+        if (!readTriple("grid", grid, 1) || !readTriple("threadgroup", threadgroup, 1)) {
+            MPS_LOG_ERROR("mps.metal_kernel_lib: grid/threadgroup missing or out of range\n");
+            return false;
+        }
+        // "dispatch": "threads" (grid = total threads, default) or
+        // "threadgroups" (grid = threadgroup count).
+        bool by_threadgroups = false;
+        if (auto disp = bc.getString("dispatch")) {
+            if (*disp == "threads") {
+                by_threadgroups = false;
+            } else if (*disp == "threadgroups") {
+                by_threadgroups = true;
+            } else {
+                MPS_LOG_ERROR("mps.metal_kernel_lib: unknown dispatch '%s'\n", disp->str().c_str());
+                return false;
+            }
+        }
+        // Optional explicit buffer layout.
+        std::vector<mlx::core::MklBuffer> buffers;
+        if (auto* barr = bc.getArray("buffers")) {
+            for (auto& e : *barr) {
+                auto* obj = e.getAsObject();
+                if (!obj) {
+                    MPS_LOG_ERROR("mps.metal_kernel_lib: buffer entry not an object\n");
+                    return false;
+                }
+                // An ignored key is a silent wrong answer: a misspelt
+                // bytes_to_zero would leave the output uninitialized.
+                for (const auto& kv : *obj) {
+                    llvm::StringRef key = kv.first;
+                    if (key != "slot" && key != "kind" && key != "arg" && key != "bytes" &&
+                        key != "bytes_to_zero") {
+                        MPS_LOG_ERROR("mps.metal_kernel_lib: unknown buffer key '%s'\n",
+                                      key.str().c_str());
+                        return false;
+                    }
+                }
+                mlx::core::MklBuffer b;
+                auto slot = obj->getInteger("slot");
+                auto kind = obj->getString("kind");
+                if (!slot || !kind) {
+                    MPS_LOG_ERROR("mps.metal_kernel_lib: buffer missing slot/kind\n");
+                    return false;
+                }
+                if (*slot < 0 || *slot >= kMaxMetalBuffers) {
+                    MPS_LOG_ERROR(
+                        "mps.metal_kernel_lib: buffer slot %lld outside Metal's "
+                        "0..%u range\n",
+                        static_cast<long long>(*slot), kMaxMetalBuffers - 1);
+                    return false;
+                }
+                b.slot = static_cast<int>(*slot);
+                if (*kind != "output" && obj->get("bytes_to_zero")) {
+                    MPS_LOG_ERROR(
+                        "mps.metal_kernel_lib: bytes_to_zero on a non-output buffer (inputs "
+                        "are read-only)\n");
+                    return false;
+                }
+                if (*kind == "input") {
+                    auto arg = obj->getInteger("arg");
+                    if (!arg || *arg < 0 || *arg >= static_cast<int64_t>(op->getNumOperands())) {
+                        MPS_LOG_ERROR(
+                            "mps.metal_kernel_lib: buffer input arg missing or out of range\n");
+                        return false;
+                    }
+                    b.kind = mlx::core::MklBuffer::kInput;
+                    b.arg = static_cast<int>(*arg);
+                } else if (*kind == "output") {
+                    auto arg = obj->getInteger("arg");
+                    if (!arg || *arg < 0 || *arg >= static_cast<int64_t>(op->getNumResults())) {
+                        MPS_LOG_ERROR(
+                            "mps.metal_kernel_lib: buffer output arg missing or out of range\n");
+                        return false;
+                    }
+                    b.kind = mlx::core::MklBuffer::kOutput;
+                    b.arg = static_cast<int>(*arg);
+                    if (auto* z = obj->get("bytes_to_zero")) {
+                        auto n = z->getAsInteger();
+                        if (!n || *n < 0) {
+                            MPS_LOG_ERROR(
+                                "mps.metal_kernel_lib: bytes_to_zero not a non-negative "
+                                "integer\n");
+                            return false;
+                        }
+                        b.bytes_to_zero = static_cast<uint64_t>(*n);
+                    }
+                } else if (*kind == "bytes") {
+                    b.kind = mlx::core::MklBuffer::kBytes;
+                    auto* data = obj->getArray("bytes");
+                    if (!data) {
+                        MPS_LOG_ERROR("mps.metal_kernel_lib: bytes buffer missing data\n");
+                        return false;
+                    }
+                    b.bytes.reserve(data->size());
+                    for (auto& v : *data) {
+                        auto byte = v.getAsInteger();
+                        if (!byte || *byte < 0 || *byte > 255) {
+                            MPS_LOG_ERROR(
+                                "mps.metal_kernel_lib: bytes entry not an integer in [0, 255]\n");
+                            return false;
+                        }
+                        b.bytes.push_back(static_cast<uint8_t>(*byte));
+                    }
+                } else {
+                    MPS_LOG_ERROR("mps.metal_kernel_lib: unknown buffer kind\n");
+                    return false;
+                }
+                buffers.push_back(std::move(b));
+            }
+        }
+        // Positional binding uses one slot per operand and result.
+        if (buffers.empty() && op->getNumOperands() + op->getNumResults() > kMaxMetalBuffers) {
+            MPS_LOG_ERROR(
+                "mps.metal_kernel_lib: %u inputs + %u outputs needs more than the %u "
+                "buffer slots Metal provides\n",
+                op->getNumOperands(), op->getNumResults(), kMaxMetalBuffers);
+            return false;
+        }
+
+        // Optional function constants.
+        std::vector<mlx::core::MklConstant> constants;
+        if (auto* carr = bc.getArray("function_constants")) {
+            for (auto& e : *carr) {
+                auto* obj = e.getAsObject();
+                auto idx = obj ? obj->getInteger("index") : std::nullopt;
+                auto type = obj ? obj->getString("type") : std::nullopt;
+                if (!obj || !idx || !type) {
+                    MPS_LOG_ERROR("mps.metal_kernel_lib: function_constant missing index/type\n");
+                    return false;
+                }
+                if (*idx < 0 || *idx > std::numeric_limits<int>::max()) {
+                    MPS_LOG_ERROR("mps.metal_kernel_lib: function_constant index out of range\n");
+                    return false;
+                }
+                mlx::core::MklConstant c;
+                c.index = static_cast<int>(*idx);
+                if (*type == "bool") {
+                    auto v = obj->getBoolean("value");
+                    if (!v) {
+                        MPS_LOG_ERROR(
+                            "mps.metal_kernel_lib: bool function_constant missing value\n");
+                        return false;
+                    }
+                    c.type = mlx::core::MklConstant::kBool;
+                    c.value = {static_cast<uint8_t>(*v ? 1 : 0)};
+                } else if (*type == "int") {
+                    auto v = obj->getInteger("value");
+                    if (!v || *v < std::numeric_limits<int32_t>::min() ||
+                        *v > std::numeric_limits<int32_t>::max()) {
+                        MPS_LOG_ERROR(
+                            "mps.metal_kernel_lib: int function_constant missing or out of 32-bit "
+                            "range\n");
+                        return false;
+                    }
+                    c.type = mlx::core::MklConstant::kInt;
+                    int32_t iv = static_cast<int32_t>(*v);
+                    c.value.assign(reinterpret_cast<uint8_t*>(&iv),
+                                   reinterpret_cast<uint8_t*>(&iv) + sizeof(iv));
+                } else if (*type == "uint") {
+                    auto v = obj->getInteger("value");
+                    if (!v || *v < 0 ||
+                        *v > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+                        MPS_LOG_ERROR(
+                            "mps.metal_kernel_lib: uint function_constant missing, negative, or "
+                            "out of 32-bit range\n");
+                        return false;
+                    }
+                    c.type = mlx::core::MklConstant::kUint;
+                    uint32_t uv = static_cast<uint32_t>(*v);
+                    c.value.assign(reinterpret_cast<uint8_t*>(&uv),
+                                   reinterpret_cast<uint8_t*>(&uv) + sizeof(uv));
+                } else if (*type == "float") {
+                    auto v = obj->getNumber("value");
+                    if (!v) {
+                        MPS_LOG_ERROR(
+                            "mps.metal_kernel_lib: float function_constant missing value\n");
+                        return false;
+                    }
+                    c.type = mlx::core::MklConstant::kFloat;
+                    float fv = static_cast<float>(*v);
+                    c.value.assign(reinterpret_cast<uint8_t*>(&fv),
+                                   reinterpret_cast<uint8_t*>(&fv) + sizeof(fv));
+                } else {
+                    MPS_LOG_ERROR("mps.metal_kernel_lib: unknown constant type\n");
+                    return false;
+                }
+                constants.push_back(std::move(c));
+            }
+        }
+
+        std::vector<mlx::core::array> inputs;
+        inputs.reserve(op->getNumOperands());
+        for (unsigned i = 0; i < op->getNumOperands(); ++i) {
+            auto* v = RequireValue(values, op->getOperand(i), "mps.metal_kernel_lib");
+            if (!v)
+                return false;
+            inputs.push_back(*v);
+        }
+
+        std::vector<mlx::core::Shape> out_shapes;
+        std::vector<mlx::core::Dtype> out_dtypes;
+        out_shapes.reserve(op->getNumResults());
+        out_dtypes.reserve(op->getNumResults());
+        for (unsigned i = 0; i < op->getNumResults(); ++i) {
+            auto rt = mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(i).getType());
+            if (!rt) {
+                MPS_LOG_ERROR("mps.metal_kernel_lib: result %u is not RankedTensorType\n", i);
+                return false;
+            }
+            out_shapes.push_back(GetShape(rt));
+            out_dtypes.push_back(MlirTypeToMlxDtype(rt.getElementType()));
+        }
+
+        auto results = mlx::core::metal_kernel_lib(
+            inputs, out_shapes, out_dtypes, pathOpt->str(), nameOpt->str(), hash_name, grid,
+            threadgroup, by_threadgroups, std::move(buffers), std::move(constants));
+        if (results.size() != op->getNumResults()) {
+            MPS_LOG_ERROR("mps.metal_kernel_lib: kernel produced %zu outputs, expected %u\n",
+                          results.size(), op->getNumResults());
+            return false;
+        }
+        for (unsigned i = 0; i < op->getNumResults(); ++i)
+            values.emplace(ToKey(op->getResult(i)), std::move(results[i]));
         return true;
     }
 
@@ -1860,9 +2378,12 @@ bool HandleCustomCall(mlir::Operation* op, ValueMap& values, std::vector<mlx::co
     // Handle mps.sdpa_bwd — backward for SDPA via mlx::core::vjp.
     // Inputs: q, k, v, mask, grad_out; backend_config: {"scale": <float>}
     // Outputs: dq, dk, dv
+    // A fourth result additionally returns the cotangent of the mask, which an additive bias
+    // needs: in triangle attention the bias is a projection of the pair representation, so
+    // without it the gradient w.r.t. the model input is wrong rather than merely absent.
     if (callTargetName == "mps.sdpa_bwd") {
-        if (op->getNumOperands() != 5 || op->getNumResults() != 3) {
-            MPS_LOG_ERROR("mps.sdpa_bwd: expected 5 inputs and 3 outputs\n");
+        if (op->getNumOperands() != 5 || (op->getNumResults() != 3 && op->getNumResults() != 4)) {
+            MPS_LOG_ERROR("mps.sdpa_bwd: expected 5 inputs and 3 or 4 outputs\n");
             return false;
         }
         auto* q = RequireValue(values, op->getOperand(0), "mps.sdpa_bwd");
@@ -1882,15 +2403,41 @@ bool HandleCustomCall(mlir::Operation* op, ValueMap& values, std::vector<mlx::co
         if (auto v = bc.getNumber("scale"))
             scale = static_cast<float>(*v);
 
-        auto additive_mask = MaskToAdditive(*mask, q->dtype());
-        auto vjp_fn = [scale, &additive_mask](const std::vector<mlx::core::array>& primals) {
+        bool wantMaskGrad = op->getNumResults() == 4;
+        if (wantMaskGrad && mask->dtype() == mlx::core::bool_) {
+            MPS_LOG_ERROR("mps.sdpa_bwd: a mask cotangent requires a floating (additive) mask; a "
+                          "boolean gating mask is not differentiable\n");
+            return false;
+        }
+
+        int q_head_dim = q->shape().back();
+        int v_head_dim = v->shape().back();
+        int padded = SdpaPaddedHeadDim(std::max(q_head_dim, v_head_dim));
+        auto qp = PadHeadDim(*q, padded);
+        auto kp = PadHeadDim(*k, padded);
+        auto vp = PadHeadDim(*v, padded);
+        // The cotangent matches the forward output, so it is padded alongside the values.
+        auto gp = PadHeadDim(*g, padded);
+        auto dtype = q->dtype();
+
+        std::vector<mlx::core::array> primals{qp, kp, vp};
+        // The mask becomes a primal only when its cotangent is wanted; otherwise it stays
+        // captured, keeping the differentiated graph exactly as small as it was before.
+        if (wantMaskGrad)
+            primals.push_back(*mask);
+        auto additive_mask = MaskToAdditive(*mask, dtype);
+        auto vjp_fn = [scale, dtype, wantMaskGrad,
+                       &additive_mask](const std::vector<mlx::core::array>& p) {
+            auto m = wantMaskGrad ? mlx::core::astype(p[3], dtype) : additive_mask;
             return std::vector<mlx::core::array>{mlx::core::fast::scaled_dot_product_attention(
-                primals[0], primals[1], primals[2], scale, "", additive_mask)};
+                p[0], p[1], p[2], scale, "", m)};
         };
-        auto [fwd_out, grads] = mlx::core::vjp(vjp_fn, {*q, *k, *v}, {*g});
-        values.emplace(ToKey(op->getResult(0)), std::move(grads[0]));
-        values.emplace(ToKey(op->getResult(1)), std::move(grads[1]));
-        values.emplace(ToKey(op->getResult(2)), std::move(grads[2]));
+        auto [fwd_out, grads] = mlx::core::vjp(vjp_fn, primals, {gp});
+        values.emplace(ToKey(op->getResult(0)), UnpadHeadDim(grads[0], q_head_dim));
+        values.emplace(ToKey(op->getResult(1)), UnpadHeadDim(grads[1], q_head_dim));
+        values.emplace(ToKey(op->getResult(2)), UnpadHeadDim(grads[2], v_head_dim));
+        if (wantMaskGrad)
+            values.emplace(ToKey(op->getResult(3)), std::move(grads[3]));
         return true;
     }
 
@@ -1912,14 +2459,19 @@ bool HandleCustomCall(mlir::Operation* op, ValueMap& values, std::vector<mlx::co
         if (auto v = bc.getNumber("scale"))
             scale = static_cast<float>(*v);
 
+        int q_head_dim = q->shape().back();
+        int v_head_dim = v->shape().back();
+        int padded = SdpaPaddedHeadDim(std::max(q_head_dim, v_head_dim));
         auto vjp_fn = [scale](const std::vector<mlx::core::array>& primals) {
             return std::vector<mlx::core::array>{mlx::core::fast::scaled_dot_product_attention(
                 primals[0], primals[1], primals[2], scale, "causal")};
         };
-        auto [fwd_out, grads] = mlx::core::vjp(vjp_fn, {*q, *k, *v}, {*g});
-        values.emplace(ToKey(op->getResult(0)), std::move(grads[0]));
-        values.emplace(ToKey(op->getResult(1)), std::move(grads[1]));
-        values.emplace(ToKey(op->getResult(2)), std::move(grads[2]));
+        auto [fwd_out, grads] = mlx::core::vjp(
+            vjp_fn, {PadHeadDim(*q, padded), PadHeadDim(*k, padded), PadHeadDim(*v, padded)},
+            {PadHeadDim(*g, padded)});
+        values.emplace(ToKey(op->getResult(0)), UnpadHeadDim(grads[0], q_head_dim));
+        values.emplace(ToKey(op->getResult(1)), UnpadHeadDim(grads[1], q_head_dim));
+        values.emplace(ToKey(op->getResult(2)), UnpadHeadDim(grads[2], v_head_dim));
         return true;
     }
 
@@ -2035,7 +2587,12 @@ bool HandleCustomCall(mlir::Operation* op, ValueMap& values, std::vector<mlx::co
         if (auto v = ParseBackendConfig(customCallOp).getBoolean("lower"))
             lower = *v;
 
-        auto a_contig = mlx::core::contiguous(*a);
+        // Only the triangle selected by `lower` is read (row-major view).
+        int n = a->shape(-1);
+        auto ones = mlx::core::ones({n, n}, mlx::core::bool_);
+        auto [ok, a_safe] =
+            GuardNonFiniteMatrices(*a, lower ? mlx::core::tril(ones) : mlx::core::triu(ones));
+        auto a_contig = mlx::core::contiguous(a_safe);
         // Run eigh on the CPU (LAPACK). The vendored Metal Jacobi kernel
         // intermittently races under MLX's untracked-resource model AND is
         // 10-90x slower than CPU eigh across all sizes; upstream MLX has no GPU
@@ -2049,8 +2606,8 @@ bool HandleCustomCall(mlir::Operation* op, ValueMap& values, std::vector<mlx::co
         // genuinely symmetric inputs both choices are equivalent.
         auto [eigenvalues, eigenvectors] =
             mlx::core::linalg::eigh(a_contig, lower ? "U" : "L", mlx::core::Device::cpu);
-        values.emplace(ToKey(op->getResult(0)), std::move(eigenvectors));
-        values.emplace(ToKey(op->getResult(1)), std::move(eigenvalues));
+        values.emplace(ToKey(op->getResult(0)), MaskNonFiniteOutput(eigenvectors, ok));
+        values.emplace(ToKey(op->getResult(1)), MaskNonFiniteOutput(eigenvalues, ok));
         return true;
     }
 
@@ -2134,7 +2691,8 @@ bool HandleCustomCall(mlir::Operation* op, ValueMap& values, std::vector<mlx::co
         if (auto v = ParseBackendConfig(customCallOp).getBoolean("full_matrices"))
             full_matrices = *v;
 
-        auto a_contig = mlx::core::contiguous(*a);
+        auto [ok, a_safe] = GuardNonFiniteMatrices(*a);
+        auto a_contig = mlx::core::contiguous(a_safe);
         // Run SVD on the CPU (same rationale as eigh/qr).
         auto results = mlx::core::linalg::svd(a_contig, compute_uv, mlx::core::Device::cpu);
 
@@ -2143,9 +2701,9 @@ bool HandleCustomCall(mlir::Operation* op, ValueMap& values, std::vector<mlx::co
                 MPS_LOG_ERROR("mps.svd: MLX returned %zu results, expected 3\n", results.size());
                 return false;
             }
-            auto U = results[0];   // M×M (full)
-            auto S = results[1];   // K
-            auto Vt = results[2];  // N×N (full)
+            auto U = results[0];         // M×M (full)
+            const auto& S = results[1];  // K
+            auto Vt = results[2];        // N×N (full)
 
             if (!full_matrices) {
                 // Slice to thin: U → M×K, Vt → K×N
@@ -2166,15 +2724,15 @@ bool HandleCustomCall(mlir::Operation* op, ValueMap& values, std::vector<mlx::co
             }
 
             // JAX svd_p returns (s, u, vt) – singular values first!
-            values.emplace(ToKey(op->getResult(0)), std::move(S));
-            values.emplace(ToKey(op->getResult(1)), std::move(U));
-            values.emplace(ToKey(op->getResult(2)), std::move(Vt));
+            values.emplace(ToKey(op->getResult(0)), MaskNonFiniteOutput(S, ok));
+            values.emplace(ToKey(op->getResult(1)), MaskNonFiniteOutput(U, ok));
+            values.emplace(ToKey(op->getResult(2)), MaskNonFiniteOutput(Vt, ok));
         } else {
             if (results.size() != 1) {
                 MPS_LOG_ERROR("mps.svd: MLX returned %zu results, expected 1\n", results.size());
                 return false;
             }
-            values.emplace(ToKey(op->getResult(0)), std::move(results[0]));  // S
+            values.emplace(ToKey(op->getResult(0)), MaskNonFiniteOutput(results[0], ok));  // S
         }
         return true;
     }

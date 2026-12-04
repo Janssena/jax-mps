@@ -1,6 +1,9 @@
 // Shape, type conversion, and data movement op handlers.
 
+#include <algorithm>
+#include <numeric>
 #include <unordered_set>
+#include <vector>
 
 #include "pjrt_plugin/ops/handler_utils.h"
 #include "stablehlo/dialect/StablehloOps.h"
@@ -62,7 +65,7 @@ bool HandleBroadcastInDim(mlir::Operation* op, ValueMap& values,
 
     auto broadcastDims = broadcastOp.getBroadcastDimensions();
 
-    // Validate broadcast dimensions are in bounds
+    // Validate broadcast dimensions are in bounds (spec C3)
     for (int64_t dim : broadcastDims) {
         if (dim < 0 || static_cast<size_t>(dim) >= outputShape->size()) {
             MPS_LOG_ERROR("stablehlo.broadcast_in_dim: dimension %lld out of bounds [0, %zu)\n",
@@ -71,16 +74,69 @@ bool HandleBroadcastInDim(mlir::Operation* op, ValueMap& values,
         }
     }
 
-    // Build the intermediate shape with 1s for non-broadcast dims
-    mlx::core::Shape intermediateShape(outputShape->size(), 1);
+    // Validate size(broadcast_dimensions) == rank(operand). Note: StableHLO's 
+    // verifier rejects code not meeting this constraint at parse time 
+    // ("broadcast_dimensions size (1) does not match operand rank (2)"), so a 
+    // module reaching this handler has already been validated and these branches 
+    // are not reachable through the normal compile path. They are kept so the 
+    // handler is safe on its own terms if it is ever handed unverified IR.
+    if (broadcastDims.size() != input->ndim()) {
+        MPS_LOG_ERROR(
+            "stablehlo.broadcast_in_dim: broadcast_dimensions size %zu != operand rank %d\n",
+            broadcastDims.size(), static_cast<int>(input->ndim()));
+        return false;
+    }
+
+    // Validate broadcast dimensions are unique. Duplicates would make two input
+    // axes claim the same output dimension, silently dropping one of them and 
+    // leaving the reshape below to fail on an element-count mismatch instead of 
+    // reporting the real cause. Also verifier-enforced so this is unreachable 
+    // via compile_and_load, see the note on C2 above.
     for (size_t i = 0; i < broadcastDims.size(); ++i) {
-        int64_t dim = broadcastDims[i];
-        if (static_cast<int>(i) < input->ndim()) {
-            intermediateShape[dim] = input->shape(static_cast<int>(i));
+        for (size_t j = i + 1; j < broadcastDims.size(); ++j) {
+            if (broadcastDims[i] == broadcastDims[j]) {
+                MPS_LOG_ERROR("stablehlo.broadcast_in_dim: duplicate broadcast dimension %lld\n",
+                              broadcastDims[i]);
+                return false;
+            }
         }
     }
 
-    auto reshaped = mlx::core::reshape(*input, intermediateShape);
+    // broadcast_dimensions maps input axis i to output axis broadcastDims[i].
+    // Per the StableHLO spec this may be unsorted, in which case the mapping 
+    // transposes the input axes (e.g. dims=[2,1] swaps two axes; dims=[3,2,1] 
+    // reverses three). Reshaping alone preserves the input's row-major element 
+    // order, so for any non-ascending broadcastDims it would silently mis-map 
+    // the axes and return transposed data. In practice jax.numpy's higher-level 
+    // ops never happen to construct a non-ascending call, which is how this went
+    // untested. Fix: Reorder the input axes so their targets are ascending first, 
+    // then the reshape places each axis at the correct output dimension.
+    int inRank = static_cast<int>(input->ndim());
+    std::vector<int> axisOrder(inRank);
+    std::iota(axisOrder.begin(), axisOrder.end(), 0);
+    std::sort(axisOrder.begin(), axisOrder.end(),
+              [&](int a, int b) { return broadcastDims[a] < broadcastDims[b]; });
+
+    bool isAscending = true;
+    for (int i = 0; i < inRank; ++i) {
+        if (axisOrder[i] != i) {
+            isAscending = false;
+            break;
+        }
+    }
+
+    mlx::core::array reordered = isAscending ? *input : mlx::core::transpose(*input, axisOrder);
+
+    // After the (optional) transpose, axis j of `reordered` is original input
+    // axis axisOrder[j], whose target output dim broadcastDims[axisOrder[j]] is
+    // now ascending in j, so a reshape into the output-rank shape is layout
+    // correct.
+    mlx::core::Shape intermediateShape(outputShape->size(), 1);
+    for (int j = 0; j < inRank; ++j) {
+        intermediateShape[broadcastDims[axisOrder[j]]] = reordered.shape(j);
+    }
+
+    auto reshaped = mlx::core::reshape(reordered, intermediateShape);
     values.emplace(ToKey(op->getResult(0)), mlx::core::broadcast_to(reshaped, *outputShape));
     return true;
 }
